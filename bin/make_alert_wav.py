@@ -28,7 +28,7 @@ def tone(freq, ms, vol=0.5):
 
 def main():
     samples = tone(988, 120) + tone(0, 40) + tone(1319, 160)   # B5 .. gap .. E6
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     path = os.path.join(root, "share", "alert.wav")
     w = wave.open(path, "w")
     w.setnchannels(1)

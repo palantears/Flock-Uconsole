@@ -38,7 +38,8 @@ from datetime import datetime, timezone
 from xml.sax.saxutils import escape as xml_escape
 
 # Repo layout: this script lives in bin/, libraries in lib/, data in share/.
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# realpath (not abspath) so a symlink on $PATH still resolves to the repo root.
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 import _blecore as ble        # noqa: E402
 import flock_match            # noqa: E402

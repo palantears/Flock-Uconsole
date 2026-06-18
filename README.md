@@ -101,6 +101,25 @@ sudo bin/flock_detect --test-audio
 python3 tests/test_flock_match.py
 ```
 
+### Install on PATH (optional)
+
+The launcher locates `lib/` and `share/` from its own real path, so either of
+these works — no extra setup, no `--lib` flag:
+
+```sh
+# A) add bin/ to your PATH (e.g. in ~/.bashrc)
+export PATH="$HOME/Projects/Flock-Uconsole/bin:$PATH"
+
+# B) symlink just the launcher into an existing PATH dir
+sudo ln -s ~/Projects/Flock-Uconsole/bin/flock_detect /usr/local/bin/flock_detect
+```
+
+The symlink case works because the script resolves its location with `realpath`,
+following the link back to the repo. Logs still default to `<repo>/flock_logs/`;
+set an absolute `[output].path` in the config if you'd rather log elsewhere.
+
+### Output
+
 Output goes to `<output.path>.{jsonl,csv,kml}`:
 
 - **`.jsonl`** — append-only event stream (one line per new device / re-alert).
