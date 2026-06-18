@@ -2,19 +2,23 @@
 """
 Unit tests for the pure matcher. Stdlib unittest, no hardware, no root:
 
-    python3 test_flock_match.py
+    python3 tests/test_flock_match.py        # (or: python3 -m unittest from repo root)
 
 Builds synthetic adverts, parses them through _blecore, asserts the matcher
 returns the expected signal tags.
 """
 import json
+import os
+import sys
 import unittest
 
-import _blecore as ble
-import flock_match
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+import _blecore as ble        # noqa: E402
+import flock_match            # noqa: E402
 
-
-SIGS = flock_match.load_signatures("flock_signatures.json")
+SIG_PATH = os.path.join(ROOT, "share", "flock_signatures.json")
+SIGS = flock_match.load_signatures(SIG_PATH)
 
 
 def ad(t, payload):
@@ -105,7 +109,7 @@ class TestCombined(unittest.TestCase):
 
 class TestSignatureFile(unittest.TestCase):
     def _load(self):
-        with open("flock_signatures.json") as f:
+        with open(SIG_PATH) as f:
             return json.load(f)
 
     def test_oui_count_is_canonical_31(self):

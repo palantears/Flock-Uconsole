@@ -3,15 +3,15 @@
 
 [output]
 # Base path for logs. Extensions are derived: <path>.jsonl / .csv / .kml
-# A relative path resolves beside flock_detect; set an absolute path to log
+# A relative path resolves against the repo root; set an absolute path to log
 # elsewhere. HARD RULE: if the directory is not writeable, flock_detect refuses
 # to start (no silent fallback).
 path = "flock_logs/detections"
 formats = ["jsonl", "csv", "kml"]
 
 [signatures]
-# Relative paths resolve against flock_detect's own directory.
-path = "flock_signatures.json"
+# Relative paths resolve against the repo root (where this config lives).
+path = "share/flock_signatures.json"
 
 [ble]
 device = "hci0"

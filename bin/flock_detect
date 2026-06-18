@@ -15,15 +15,15 @@ Raven service UUID) is a hit; the record notes WHICH signal(s) fired. The first
 time a MAC is seen this session it logs + chirps; repeats update last-seen /
 best-RSSI / fix silently (unless [dedupe].realert_seconds re-arms it).
 
-Needs root for the live BLE socket:   sudo ./flock_detect
-No root / no hardware needed for:     ./flock_detect --self-test
+Needs root for the live BLE socket:   sudo bin/flock_detect
+No root / no hardware needed for:     bin/flock_detect --self-test
 
 Usage:
-    sudo ./flock_detect                      # run, using flock_detect.toml
-    sudo ./flock_detect --config my.toml
-    sudo ./flock_detect -i hci1 --no-audio
-    ./flock_detect --self-test               # synthetic adverts through the pipeline
-    ./flock_detect --print-config            # show effective config and exit
+    sudo bin/flock_detect                      # run, using flock_detect.toml
+    sudo bin/flock_detect --config my.toml
+    sudo bin/flock_detect -i hci1 --no-audio
+    bin/flock_detect --self-test               # synthetic adverts through the pipeline
+    bin/flock_detect --print-config            # show effective config and exit
 
 Config (flock_detect.toml): output path (refuse-if-not-writeable), signature
 file, BLE device, gpsd socket, audio, dedupe window. Stdlib only.
@@ -37,7 +37,9 @@ import time
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape as xml_escape
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Repo layout: this script lives in bin/, libraries in lib/, data in share/.
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))
 import _blecore as ble        # noqa: E402
 import flock_match            # noqa: E402
 import flock_gps              # noqa: E402
@@ -47,12 +49,10 @@ try:
 except ModuleNotFoundError:   # pragma: no cover
     tomllib = None
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-
 DEFAULT_CONFIG = {
-    "output": {"path": os.path.join(HERE, "flock_logs", "detections"),
+    "output": {"path": os.path.join(ROOT, "flock_logs", "detections"),
                "formats": ["jsonl", "csv", "kml"]},
-    "signatures": {"path": "flock_signatures.json"},
+    "signatures": {"path": "share/flock_signatures.json"},
     "ble": {"device": "hci0", "active": False},
     "gps": {"host": "127.0.0.1", "port": 2947, "stale_after": 5.0},
     "audio": {"enabled": True, "wav": "", "player": "paplay", "speaker_on": True},
@@ -88,7 +88,7 @@ def load_config(path):
 
 def _resolve(path):
     """Resolve a possibly-relative path against flock_detect's own directory."""
-    return path if os.path.isabs(path) else os.path.join(HERE, path)
+    return path if os.path.isabs(path) else os.path.join(ROOT, path)
 
 
 def iso(ts):
@@ -114,7 +114,7 @@ class Alerter:
         self.enabled = audio.get("enabled", True)
         self.player = audio.get("player", "paplay")
         self.speaker_on = audio.get("speaker_on", True)
-        self.wav = audio.get("wav") or os.path.join(HERE, "alert.wav")
+        self.wav = audio.get("wav") or os.path.join(ROOT, "share", "alert.wav")
 
     def _play_cmd(self):
         """Build the argv that reaches an audible sink in the right session."""
@@ -332,8 +332,8 @@ def run_live(det, cfg):
         sys.exit("flock_detect: bad ble.device %r (expected hci0 or 0)" % cfg["ble"]["device"])
 
     if os.geteuid() != 0:
-        sys.exit("flock_detect needs root for the raw HCI socket — run: sudo ./flock_detect\n"
-                 "  (or ./flock_detect --self-test to exercise the pipeline without hardware)")
+        sys.exit("flock_detect needs root for the raw HCI socket — run: sudo bin/flock_detect\n"
+                 "  (or bin/flock_detect --self-test to exercise the pipeline without hardware)")
 
     det.alerter.setup()             # un-mute the gated speaker amp (best-effort)
     gps = flock_gps.open_gps(cfg["gps"]["host"], cfg["gps"]["port"], cfg["gps"]["stale_after"])
@@ -402,7 +402,7 @@ def main():
     ap = argparse.ArgumentParser(
         description="Passive BLE detector for Flock Safety / Raven, with GPS wardrive logging.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    default_cfg = os.path.join(HERE, "flock_detect.toml")
+    default_cfg = os.path.join(ROOT, "flock_detect.toml")
     ap.add_argument("--config", default=default_cfg,
                     help="config TOML (default: flock_detect.toml beside this script)")
     ap.add_argument("-i", "--device", help="HCI device (overrides config; e.g. hci0)")

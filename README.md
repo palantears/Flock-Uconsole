@@ -39,8 +39,8 @@ detection records *which* signal(s) fired, for triage:
    SIG services (`0x1809`/`0x180a`/`0x1819`) only corroborate, never fire alone
    (any device may advertise them).
 
-Signatures live in [`flock_signatures.json`](flock_signatures.json) — updatable,
-because Flock/Raven hardware drifts.
+Signatures live in [`share/flock_signatures.json`](share/flock_signatures.json) —
+updatable, because Flock/Raven hardware drifts.
 
 ---
 
@@ -58,7 +58,7 @@ because Flock/Raven hardware drifts.
   automatically: the gated speaker amp is un-muted via `radio spk on` at
   startup, and because the tool runs as root while PipeWire lives in your user
   session, playback is dropped to `SUDO_USER` (so `sudo paplay` doesn't hit
-  "Connection refused"). Test it with `sudo ./flock_detect --test-audio`.
+  "Connection refused"). Test it with `sudo bin/flock_detect --test-audio`.
 - **Output path** from the config must be writeable, or the tool refuses to
   start (no silent fallback).
 
@@ -84,21 +84,21 @@ git clone https://github.com/palantears/Flock-Uconsole
 cd Flock-Uconsole
 
 # live capture (needs root for the HCI socket)
-sudo ./flock_detect
+sudo bin/flock_detect
 
 # options
-sudo ./flock_detect --config my.toml      # alternate config
-sudo ./flock_detect -i hci1 --no-audio    # different adapter, silent
-./flock_detect --print-config             # show effective config, exit
+sudo bin/flock_detect --config my.toml      # alternate config
+sudo bin/flock_detect -i hci1 --no-audio    # different adapter, silent
+bin/flock_detect --print-config             # show effective config, exit
 
 # exercise the whole pipeline with synthetic adverts — no root, no hardware:
-./flock_detect --self-test
+bin/flock_detect --self-test
 
 # amp on + play the alert tone once, then exit (run with sudo for the live path):
-sudo ./flock_detect --test-audio
+sudo bin/flock_detect --test-audio
 
 # unit-test the pure matcher:
-python3 test_flock_match.py
+python3 tests/test_flock_match.py
 ```
 
 Output goes to `<output.path>.{jsonl,csv,kml}`:
@@ -122,18 +122,23 @@ window. CLI flags override the config where they overlap.
 
 ---
 
-## Files
+## Layout
 
-| File | Role |
-|------|------|
-| `flock_detect` | the tool (headless, line-per-detection) |
-| `_blecore.py` | raw-HCI BLE ingest + AD-structure parser |
-| `flock_match.py` | pure signature matcher (unit-tested) |
-| `flock_gps.py` | cooperative gpsd JSON-socket reader (fix-age/mode aware) |
-| `flock_signatures.json` | OUI prefixes, names, mfr IDs, Raven UUIDs — updatable |
-| `flock_detect.toml` | configuration |
-| `alert.wav` / `make_alert_wav.py` | bundled alert tone + its reproducible generator |
-| `test_flock_match.py` | matcher unit tests |
+```
+bin/
+  flock_detect            the tool (headless, line-per-detection)
+  make_alert_wav.py       regenerates share/alert.wav (reproducible)
+lib/
+  _blecore.py             raw-HCI BLE ingest + AD-structure parser
+  flock_match.py          pure signature matcher (unit-tested)
+  flock_gps.py            cooperative gpsd JSON reader (fix-age/mode aware)
+share/
+  flock_signatures.json   OUI prefixes, names, mfr IDs, Raven UUIDs — updatable
+  alert.wav               bundled alert tone
+tests/
+  test_flock_match.py     matcher unit tests
+flock_detect.toml         configuration
+```
 
 ---
 

@@ -6,7 +6,7 @@ A short rising two-tone chirp (B5 -> E6) with fade in/out on each tone so it
 doesn't click over the uConsole's noisy PWM audio. Mono, 22050 Hz, 16-bit;
 stdlib `wave` only, so the asset is reproducible from source.
 
-    python3 make_alert_wav.py            # writes alert.wav beside this script
+    python3 bin/make_alert_wav.py        # writes share/alert.wav
 """
 import math
 import os
@@ -28,7 +28,8 @@ def tone(freq, ms, vol=0.5):
 
 def main():
     samples = tone(988, 120) + tone(0, 40) + tone(1319, 160)   # B5 .. gap .. E6
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alert.wav")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(root, "share", "alert.wav")
     w = wave.open(path, "w")
     w.setnchannels(1)
     w.setsampwidth(2)
