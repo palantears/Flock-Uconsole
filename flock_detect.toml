@@ -1,0 +1,36 @@
+# flock_detect configuration. CLI flags override these where they overlap.
+# Copy/edit to taste; pass a different file with --config PATH.
+
+[output]
+# Base path for logs. Extensions are derived: <path>.jsonl / .csv / .kml
+# A relative path resolves beside flock_detect; set an absolute path to log
+# elsewhere. HARD RULE: if the directory is not writeable, flock_detect refuses
+# to start (no silent fallback).
+path = "flock_logs/detections"
+formats = ["jsonl", "csv", "kml"]
+
+[signatures]
+# Relative paths resolve against flock_detect's own directory.
+path = "flock_signatures.json"
+
+[ble]
+device = "hci0"
+active = false          # false = passive/listen-only (no scan-requests). Keep false.
+
+[gps]
+host = "127.0.0.1"
+port = 2947
+stale_after = 5.0       # seconds without the gpsd 'time' advancing -> fix is stale
+
+[audio]
+enabled = true
+wav = ""                # "" = bundled alert.wav beside the script; or a path
+player = "paplay"       # paplay (PipeWire — what the deck runs) | aplay (raw ALSA)
+speaker_on = true       # run `radio spk on` at startup to un-mute the gated amp
+                        # NB: the uConsole terminal bell does NOT work (PWM audio),
+                        # so the alert is always a real wav, played through the
+                        # invoking user's PipeWire even when run via sudo.
+
+[dedupe]
+realert_seconds = 0     # 0 = a known MAC never re-alerts this session.
+                        # >0 = re-announce a known camera if it reappears after N s.

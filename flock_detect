@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""
+flock_detect — passive BLE detector for Flock Safety ALPR cameras and Raven
+gunshot-detection units, with GPS-tagged wardrive logging.
+
+Built for the ClockworkPi uConsole (CM5) + Hacker Gadgets AIO V2 cyberdeck.
+Listen-only: it only RECEIVES public BLE advertisements — no transmit, no
+scan-requests, no deauth. Spiritual BLE port of colonelpanichacks/flock-you.
+
+Pipeline:  HCI advert ingest (_blecore)  ->  signature match (flock_match)
+           ->  dedupe + audible alert  ->  GPS tag (flock_gps)  ->  JSON/CSV/KML.
+
+A device matching ANY signature (mfr id 0x09C8 / name substring / OUI prefix /
+Raven service UUID) is a hit; the record notes WHICH signal(s) fired. The first
+time a MAC is seen this session it logs + chirps; repeats update last-seen /
+best-RSSI / fix silently (unless [dedupe].realert_seconds re-arms it).
+
+Needs root for the live BLE socket:   sudo ./flock_detect
+No root / no hardware needed for:     ./flock_detect --self-test
+
+Usage:
+    sudo ./flock_detect                      # run, using flock_detect.toml
+    sudo ./flock_detect --config my.toml
+    sudo ./flock_detect -i hci1 --no-audio
+    ./flock_detect --self-test               # synthetic adverts through the pipeline
+    ./flock_detect --print-config            # show effective config and exit
+
+Config (flock_detect.toml): output path (refuse-if-not-writeable), signature
+file, BLE device, gpsd socket, audio, dedupe window. Stdlib only.
+"""
+import argparse
+import csv
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from xml.sax.saxutils import escape as xml_escape
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _blecore as ble        # noqa: E402
+import flock_match            # noqa: E402
+import flock_gps              # noqa: E402
+
+try:
+    import tomllib            # Python 3.11+
+except ModuleNotFoundError:   # pragma: no cover
+    tomllib = None
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+DEFAULT_CONFIG = {
+    "output": {"path": os.path.join(HERE, "flock_logs", "detections"),
+               "formats": ["jsonl", "csv", "kml"]},
+    "signatures": {"path": "flock_signatures.json"},
+    "ble": {"device": "hci0", "active": False},
+    "gps": {"host": "127.0.0.1", "port": 2947, "stale_after": 5.0},
+    "audio": {"enabled": True, "wav": "", "player": "paplay", "speaker_on": True},
+    "dedupe": {"realert_seconds": 0},
+}
+
+
+# ---- config --------------------------------------------------------------
+def _merge(base, over):
+    out = dict(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_config(path):
+    cfg = DEFAULT_CONFIG
+    if path:
+        if tomllib is None:
+            sys.exit("flock_detect: TOML config needs Python 3.11+ (tomllib).")
+        try:
+            with open(path, "rb") as f:
+                cfg = _merge(cfg, tomllib.load(f))
+        except FileNotFoundError:
+            sys.exit("flock_detect: config not found: %s" % path)
+        except tomllib.TOMLDecodeError as e:
+            sys.exit("flock_detect: bad config %s: %s" % (path, e))
+    return cfg
+
+
+def _resolve(path):
+    """Resolve a possibly-relative path against flock_detect's own directory."""
+    return path if os.path.isabs(path) else os.path.join(HERE, path)
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
+
+
+# ---- audible alert -------------------------------------------------------
+class Alerter:
+    """Plays the "here's one!" tone on a new device.
+
+    The uConsole's terminal bell is useless (PWM audio, no routed bell), so we
+    play a real wav. Two deck-specific wrinkles are handled:
+
+      * The speaker amp is gated — `radio spk on` (GPIO 11) un-mutes it. We do
+        that once at startup, best-effort.
+      * flock_detect runs as root (HCI socket), but PipeWire/WirePlumber live in
+        the invoking user's session — `sudo paplay` gets "Connection refused".
+        So when root, we drop back to the SUDO_USER with their XDG_RUNTIME_DIR
+        to reach their audio server.
+    """
+
+    def __init__(self, audio):
+        self.enabled = audio.get("enabled", True)
+        self.player = audio.get("player", "paplay")
+        self.speaker_on = audio.get("speaker_on", True)
+        self.wav = audio.get("wav") or os.path.join(HERE, "alert.wav")
+
+    def _play_cmd(self):
+        """Build the argv that reaches an audible sink in the right session."""
+        uid = os.environ.get("SUDO_UID")
+        user = os.environ.get("SUDO_USER")
+        if os.geteuid() == 0 and uid and user:
+            # run as the login user so paplay finds their PipeWire socket
+            return ["sudo", "-u", user, "env", "XDG_RUNTIME_DIR=/run/user/%s" % uid,
+                    self.player, self.wav]
+        return [self.player, self.wav]
+
+    def setup(self):
+        """One-time: un-mute the gated speaker amp. Best-effort (needs root)."""
+        if not (self.enabled and self.speaker_on):
+            return
+        try:
+            subprocess.run(["radio", "spk", "on"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def fire(self):
+        if not self.enabled:
+            return
+        try:
+            subprocess.Popen(self._play_cmd(), stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+
+# ---- detector ------------------------------------------------------------
+class Detector:
+    """Holds the session dedupe table + drives logging, alerts, exports."""
+
+    def __init__(self, sigs, cfg):
+        self.sigs = sigs
+        self.cfg = cfg
+        self.devices = {}                       # mac -> record dict
+        self.realert = cfg["dedupe"]["realert_seconds"]
+        self.alerter = Alerter(cfg["audio"])
+        self.formats = set(cfg["output"]["formats"])
+        self.base = _resolve(cfg["output"]["path"])
+        self.jsonl_path = self.base + ".jsonl"
+        self.csv_path = self.base + ".csv"
+        self.kml_path = self.base + ".kml"
+        self._jsonl = None
+
+    # -- startup / output dir check ---------------------------------------
+    def open_outputs(self):
+        out_dir = os.path.dirname(self.base) or "."
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            sys.exit("flock_detect: cannot create output dir %s: %s" % (out_dir, e))
+        if not os.access(out_dir, os.W_OK):
+            sys.exit("flock_detect: output dir not writeable: %s\n"
+                     "  (fix the [output].path in the config; refusing to run.)" % out_dir)
+        if "jsonl" in self.formats:
+            self._jsonl = open(self.jsonl_path, "a", buffering=1)  # line-buffered append
+
+    def close(self):
+        # final consolidated snapshots so last-seen/best-rssi are current
+        self._rewrite_csv()
+        self._rewrite_kml()
+        if self._jsonl:
+            self._jsonl.close()
+
+    # -- core handling ----------------------------------------------------
+    def handle(self, p, fix):
+        """Match one packet; on a hit, dedupe/log/alert. Returns the record or None."""
+        signals = self.sigs.match(p)
+        if not signals:
+            return None
+        mac = p["addr_str"]
+        now = time.time()
+        names = ble.extract_names(p)
+        cids = ["0x%04X" % c for c in ble.extract_company_ids(p)]
+        rec = self.devices.get(mac)
+
+        if rec is None:
+            rec = {
+                "mac": mac, "addr_type": ble.addr_type_name(p["addr_type"]),
+                "first_seen": now, "last_seen": now, "count": 1,
+                "names": list(dict.fromkeys(names)),
+                "company_ids": list(dict.fromkeys(cids)),
+                "signals": list(dict.fromkeys(signals)),
+                "best_rssi": p["rssi"], "last_rssi": p["rssi"],
+                "best_fix": fix, "last_fix": fix,
+                "_last_alert": now,
+            }
+            self.devices[mac] = rec
+            self._log_event(rec, "new")
+            self.alerter.fire()
+            self._rewrite_csv()
+            self._rewrite_kml()
+            self._print_line(rec, p, "NEW")
+            return rec
+
+        # repeat sighting: update, stay silent unless re-alert window elapsed
+        rec["last_seen"] = now
+        rec["count"] += 1
+        rec["last_rssi"] = p["rssi"]
+        rec["last_fix"] = fix
+        for n in names:
+            if n not in rec["names"]:
+                rec["names"].append(n)
+        for c in cids:
+            if c not in rec["company_ids"]:
+                rec["company_ids"].append(c)
+        for s in signals:
+            if s not in rec["signals"]:
+                rec["signals"].append(s)
+        if p["rssi"] > rec["best_rssi"]:        # stronger = closer; keep its fix
+            rec["best_rssi"] = p["rssi"]
+            if fix["status"] in ("2d", "3d"):
+                rec["best_fix"] = fix
+
+        tag = ""
+        if self.realert > 0 and (now - rec["_last_alert"]) >= self.realert:
+            rec["_last_alert"] = now
+            self._log_event(rec, "reseen")
+            self.alerter.fire()
+            tag = "RE-SEEN"
+        self._rewrite_csv()
+        self._rewrite_kml()
+        if tag:
+            self._print_line(rec, p, tag)
+        return rec
+
+    # -- output -----------------------------------------------------------
+    def _print_line(self, rec, p, tag):
+        fix = rec["last_fix"]
+        loc = ("%s %.5f,%.5f" % (fix["status"], fix["lat"], fix["lon"])
+               if fix["lat"] is not None else "gps:%s" % fix["status"])
+        names = (' "%s"' % " / ".join(rec["names"])) if rec["names"] else ""
+        print("%s  %4ddBm  %-17s  [%s]%s  %s  (%s)" % (
+            time.strftime("%H:%M:%S"), p["rssi"], rec["mac"],
+            " ".join(rec["signals"]), names, loc, tag), flush=True)
+
+    def _log_event(self, rec, event):
+        if not self._jsonl:
+            return
+        import json
+        fix = rec["last_fix"]
+        obj = {
+            "event": event, "ts": iso(rec["last_seen"]), "mac": rec["mac"],
+            "addr_type": rec["addr_type"], "names": rec["names"],
+            "company_ids": rec["company_ids"], "signals": rec["signals"],
+            "rssi": rec["last_rssi"],
+            "gps": fix["status"], "lat": fix["lat"], "lon": fix["lon"],
+            "fix_mode": fix["mode"], "fix_age": fix["age"],
+        }
+        self._jsonl.write(json.dumps(obj) + "\n")
+
+    _CSV_COLS = ["first_seen", "last_seen", "mac", "addr_type", "names",
+                 "company_ids", "signals", "best_rssi", "count",
+                 "gps_status", "lat", "lon", "alt", "fix_mode", "fix_age"]
+
+    def _rewrite_csv(self):
+        if "csv" not in self.formats:
+            return
+        tmp = self.csv_path + ".tmp"
+        with open(tmp, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(self._CSV_COLS)
+            for rec in self.devices.values():
+                fix = rec["best_fix"]
+                w.writerow([
+                    iso(rec["first_seen"]), iso(rec["last_seen"]), rec["mac"],
+                    rec["addr_type"], " / ".join(rec["names"]),
+                    " ".join(rec["company_ids"]), " ".join(rec["signals"]),
+                    rec["best_rssi"], rec["count"],
+                    fix["status"], fix["lat"], fix["lon"], fix["alt"],
+                    fix["mode"], fix["age"],
+                ])
+        os.replace(tmp, self.csv_path)
+
+    def _rewrite_kml(self):
+        if "kml" not in self.formats:
+            return
+        placemarks = []
+        for rec in self.devices.values():
+            fix = rec["best_fix"]
+            if fix["lat"] is None:
+                continue   # can't map a device we never had a fix for
+            label = xml_escape(rec["names"][0] if rec["names"] else rec["mac"])
+            desc = xml_escape(
+                "MAC: %s\nsignals: %s\nbest RSSI: %d dBm\ncount: %d\n"
+                "first: %s\nlast: %s\nfix: %s (mode %s)" % (
+                    rec["mac"], " ".join(rec["signals"]), rec["best_rssi"],
+                    rec["count"], iso(rec["first_seen"]), iso(rec["last_seen"]),
+                    fix["status"], fix["mode"]))
+            alt = fix["alt"] if fix["alt"] is not None else 0
+            placemarks.append(
+                "  <Placemark>\n    <name>%s</name>\n    <description>%s</description>\n"
+                "    <Point><coordinates>%s,%s,%s</coordinates></Point>\n  </Placemark>"
+                % (label, desc, fix["lon"], fix["lat"], alt))
+        doc = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+               '<kml xmlns="http://www.opengis.net/kml/2.2">\n<Document>\n'
+               '  <name>flock_detect</name>\n' + "\n".join(placemarks) +
+               "\n</Document>\n</kml>\n")
+        tmp = self.kml_path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(doc)
+        os.replace(tmp, self.kml_path)
+
+
+# ---- run modes -----------------------------------------------------------
+def run_live(det, cfg):
+    dev = cfg["ble"]["device"].lower().replace("hci", "") or "0"
+    try:
+        dev_id = int(dev)
+    except ValueError:
+        sys.exit("flock_detect: bad ble.device %r (expected hci0 or 0)" % cfg["ble"]["device"])
+
+    if os.geteuid() != 0:
+        sys.exit("flock_detect needs root for the raw HCI socket — run: sudo ./flock_detect\n"
+                 "  (or ./flock_detect --self-test to exercise the pipeline without hardware)")
+
+    det.alerter.setup()             # un-mute the gated speaker amp (best-effort)
+    gps = flock_gps.open_gps(cfg["gps"]["host"], cfg["gps"]["port"], cfg["gps"]["stale_after"])
+    sniffer = ble.Sniffer(dev_id, active=cfg["ble"]["active"])
+    sniffer.start()
+    print("flock_detect: listening on hci%d (passive), gpsd %s:%d — Ctrl-C to stop"
+          % (dev_id, cfg["gps"]["host"], cfg["gps"]["port"]), file=sys.stderr)
+    print("  logging to %s.{%s}" % (det.base, ",".join(sorted(det.formats))), file=sys.stderr)
+    try:
+        while True:
+            if sniffer.error:
+                sys.exit("flock_detect: BLE capture error: %s" % sniffer.error)
+            for p in sniffer.drain():
+                det.handle(p, gps.current())
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+    finally:
+        sniffer.stop.set()
+        sniffer.join(timeout=2)
+        gps.stop.set()
+        det.close()
+        print("flock_detect: %d unique device(s) this session." % len(det.devices),
+              file=sys.stderr)
+
+
+def run_self_test(det):
+    """Feed synthetic adverts through the real handle() pipeline — no hardware."""
+    def ad(t, payload):
+        return bytes([len(payload) + 1, t]) + payload
+
+    def synth(adv, addr, rssi):
+        ads = ble.parse_ad_structures(adv)
+        addr_bytes = bytes(int(x, 16) for x in reversed(addr.split(":")))
+        return {"seq": 0, "ts": time.time(), "event_type": 0x00, "addr_type": 0x00,
+                "addr": addr_bytes, "addr_str": addr, "rssi": rssi,
+                "adv_data": adv, "ads": ads, "raw": b"", "ext": False}
+
+    fixes = [
+        {"status": "3d", "mode": 3, "fix_time": "2026-06-18T11:00:00Z", "age": 0.2,
+         "lat": 37.33182, "lon": -122.03118, "alt": 30.0},
+        {"status": "none", "mode": 1, "fix_time": None, "age": None,
+         "lat": None, "lon": None, "alt": None},
+    ]
+    samples = [
+        (synth(ad(0xFF, bytes([0xC8, 0x09]) + b"\x01\x02"), "70:C9:4E:11:22:33", -55), fixes[0]),
+        (synth(ad(0x09, b"FS Ext Battery"), "AA:BB:CC:DD:EE:01", -70), fixes[0]),
+        (synth(ad(0x03, bytes([0x00, 0x31, 0x0A, 0x18])), "82:6B:F2:0A:0B:0C", -61), fixes[0]),
+        (synth(ad(0x09, b"Galaxy Buds"), "12:34:56:78:9A:BC", -40), fixes[0]),  # no hit
+        (synth(ad(0xFF, bytes([0xC8, 0x09])), "70:C9:4E:11:22:33", -50), fixes[0]),  # repeat, stronger
+        (synth(ad(0x09, b"Penguin-Cam"), "DE:AD:BE:EF:00:01", -66), fixes[1]),   # hit, no gps
+    ]
+    print("flock_detect --self-test: %d synthetic adverts" % len(samples), file=sys.stderr)
+    hits = 0
+    for p, fix in samples:
+        if det.handle(p, fix):
+            hits += 1
+    det.close()
+    print("self-test: %d device(s) recorded -> %s.{%s}"
+          % (len(det.devices), det.base, ",".join(sorted(det.formats))), file=sys.stderr)
+    return 0
+
+
+# ---- main ----------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(
+        description="Passive BLE detector for Flock Safety / Raven, with GPS wardrive logging.",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    default_cfg = os.path.join(HERE, "flock_detect.toml")
+    ap.add_argument("--config", default=default_cfg,
+                    help="config TOML (default: flock_detect.toml beside this script)")
+    ap.add_argument("-i", "--device", help="HCI device (overrides config; e.g. hci0)")
+    ap.add_argument("--no-audio", action="store_true", help="disable the audible alert")
+    ap.add_argument("--self-test", action="store_true",
+                    help="run synthetic adverts through the pipeline (no root/hardware)")
+    ap.add_argument("--test-audio", action="store_true",
+                    help="enable the amp + play the alert tone once, then exit")
+    ap.add_argument("--print-config", action="store_true", help="print effective config and exit")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config if os.path.exists(args.config) else None)
+    if args.device:
+        cfg["ble"]["device"] = args.device
+    if args.no_audio:
+        cfg["audio"]["enabled"] = False
+
+    if args.print_config:
+        import json
+        print(json.dumps(cfg, indent=2))
+        return
+
+    if args.test_audio:
+        a = Alerter(cfg["audio"])
+        print("flock_detect --test-audio: amp on + play %s via %s%s" % (
+            a.wav, a.player, "" if os.geteuid() == 0 else "  (run with sudo to test the live path)"),
+            file=sys.stderr)
+        a.setup()
+        a.fire()
+        time.sleep(1.5)             # let the async player finish before we exit
+        return
+
+    sig_path = _resolve(cfg["signatures"]["path"])
+    try:
+        sigs = flock_match.load_signatures(sig_path)
+    except FileNotFoundError:
+        sys.exit("flock_detect: signature file not found: %s" % sig_path)
+    print("flock_detect: signatures v%s (%d OUIs, %d names, %d mfr, %d+%d Raven UUIDs)" % (
+        sigs.version, len(sigs.oui_prefixes), len(sigs.name_subs), len(sigs.company_ids),
+        len(sigs.raven_proprietary), len(sigs.raven_standard)), file=sys.stderr)
+
+    det = Detector(sigs, cfg)
+    det.open_outputs()
+
+    if args.self_test:
+        sys.exit(run_self_test(det))
+    run_live(det, cfg)
+
+
+if __name__ == "__main__":
+    main()

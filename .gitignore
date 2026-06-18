@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Detection logs / wardrive output (never commit captured data)
+flock_logs/
+*.jsonl
+*.csv
+*.kml
+!datasets/*.csv
+
+# Private planning doc — references internal tooling; never publish
+FLOCK_DETECT_PLAN.md
+
+# Editor / OS
+.vscode/
+*.swp
+.DS_Store
